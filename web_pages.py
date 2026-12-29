@@ -819,12 +819,30 @@ video {{
     margin-left:4px;
 }}
 
+#spinner {{
+    position:fixed;
+    top:50%;
+    left:50%;
+    width:42px;
+    height:42px;
+    margin:-21px 0 0 -21px;
+    border:3px solid rgba(255,255,255,0.2);
+    border-top-color:#fff;
+    border-radius:50%;
+    animation:fvspin 0.8s linear infinite;
+    z-index:998;
+    pointer-events:none;
+    display:none;
+}}
+@keyframes fvspin{{to{{transform:rotate(360deg)}}}}
+
 </style>
 
 </head>
 
 <body>
 
+<div id="spinner"></div>
 <div id="top"><span id="top-text"></span><span id="reverse-badge">LATEST</span></div>
 
 <div id="top-right">
@@ -838,6 +856,7 @@ video {{
 id="player"
 controls
 autoplay
+preload="auto"
 playsinline
 webkit-playsinline
 referrerpolicy="no-referrer"
@@ -1142,17 +1161,32 @@ function loadVideo(num, direction, exactInitial) {{
         }});
     }}
 
-    // preload next in playback direction (replace old preload tag)
-    let oldPreload = document.querySelector('link[data-freevid-preload]');
-    if(oldPreload) oldPreload.remove();
-    let nextN = getNextAvailable(isReverse ? n - 1 : n + 1, isReverse ? -1 : 1);
-    let preload = document.createElement("link");
-    preload.rel = "preload";
-    preload.as = "video";
-    preload.setAttribute("data-freevid-preload", "1");
-    preload.href = getStreamUrl(nextN);
-    document.head.appendChild(preload);
+    // Cancel any previous deferred warm-up request
+    if(window._preloadAbort) {{ try {{ window._preloadAbort.abort(); }} catch(e) {{}} window._preloadAbort = null; }}
+    window._nextWarmUrl = getStreamUrl(getNextAvailable(isReverse ? n - 1 : n + 1, isReverse ? -1 : 1));
+    window._warmedUrl = "";
 }}
+
+const _spinner = document.getElementById("spinner");
+function _showSpin(on) {{ if(_spinner) _spinner.style.display = on ? "block" : "none"; }}
+function _warmNextVideo() {{
+    const u = window._nextWarmUrl;
+    if(!u || window._warmedUrl === u) return;
+    window._warmedUrl = u;
+    try {{
+        window._preloadAbort = new AbortController();
+        fetch(u, {{ headers: {{ "Range": "bytes=0-262143" }}, signal: window._preloadAbort.signal }}).catch(() => {{}});
+    }} catch(e) {{}}
+}}
+player.addEventListener("loadstart", () => _showSpin(true));
+player.addEventListener("waiting", () => _showSpin(true));
+player.addEventListener("playing", () => _showSpin(false));
+player.addEventListener("pause", () => _showSpin(false));
+player.addEventListener("canplay", () => _showSpin(false));
+player.addEventListener("canplaythrough", _warmNextVideo);
+player.addEventListener("stalled", () => {{
+    if(!player.paused && player.readyState < 3) _showSpin(true);
+}});
 
 // Auto-skip deleted/broken files: mark in database and advance to next
 player.onerror = () => {{
@@ -1414,9 +1448,12 @@ video{{width:100%;height:100%;object-fit:contain;background:#000}}
 #empty{{position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;gap:14px;padding:28px;text-align:center}}
 #empty h2{{font-size:22px;margin:0}}
 #empty p{{color:rgba(255,255,255,0.55);font-size:14px;max-width:340px;line-height:1.5;margin:0}}
+#spinner{{position:fixed;top:50%;left:50%;width:42px;height:42px;margin:-21px 0 0 -21px;border:3px solid rgba(255,255,255,0.2);border-top-color:#fff;border-radius:50%;animation:fvspin 0.8s linear infinite;z-index:998;pointer-events:none;display:none}}
+@keyframes fvspin{{to{{transform:rotate(360deg)}}}}
 </style>
 </head>
 <body>
+<div id="spinner"></div>
 <div id="top">
   <span class="rank-badge" id="rank-badge">#1</span>
   <span id="top-text">Loading...</span>
@@ -1433,7 +1470,7 @@ video{{width:100%;height:100%;object-fit:contain;background:#000}}
   <p>{empty_desc}</p>
   <a id="empty-home-btn" class="action-btn" href="/">Explore Categories</a>
 </div>
-<video id="player" controls autoplay playsinline webkit-playsinline referrerpolicy="no-referrer"></video>
+<video id="player" controls autoplay preload="auto" playsinline webkit-playsinline referrerpolicy="no-referrer"></video>
 <script>
 const mode = "{mode}";
 const videos = {videos_json};
@@ -1607,7 +1644,32 @@ function loadAt(i) {{
   player.load();
   const p = player.play();
   if(p && p.catch) p.catch(()=>{{}});
+  if(window._plAbort) {{ try {{ window._plAbort.abort(); }} catch(e) {{}} window._plAbort = null; }}
+  if(videos.length > 1) {{
+    const nextV = videos[(idx + 1) % videos.length];
+    window._plNextUrl = getStreamUrl(nextV);
+    window._plWarmed = "";
+  }}
 }}
+
+const _spinner = document.getElementById("spinner");
+function _showSpin(on) {{ if(_spinner) _spinner.style.display = on ? "block" : "none"; }}
+function _warmNext() {{
+  const u = window._plNextUrl;
+  if(!u || window._plWarmed === u) return;
+  window._plWarmed = u;
+  try {{
+    window._plAbort = new AbortController();
+    fetch(u, {{ headers: {{ "Range": "bytes=0-262143" }}, signal: window._plAbort.signal }}).catch(()=>{{}});
+  }} catch(e) {{}}
+}}
+player.addEventListener("loadstart", () => _showSpin(true));
+player.addEventListener("waiting", () => _showSpin(true));
+player.addEventListener("playing", () => _showSpin(false));
+player.addEventListener("pause", () => _showSpin(false));
+player.addEventListener("canplay", () => _showSpin(false));
+player.addEventListener("canplaythrough", _warmNext);
+player.addEventListener("stalled", () => {{ if(!player.paused && player.readyState < 3) _showSpin(true); }});
 
 player.onloadeddata = () => {{ videoReady = true; }};
 player.ontimeupdate = () => {{
