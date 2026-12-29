@@ -1,0 +1,419 @@
+/**
+ * FreeVid – Cloudflare Worker + D1 Persistent Database
+ *
+ * Free tier:
+ *   - Workers: 100,000 requests / day
+ *   - D1 Database: 5 GB storage, 5M reads/day, 100k writes/day
+ *
+ * Setup:
+ *   1. Deploy this Worker at https://workers.cloudflare.com/
+ *   2. Create a D1 database (Workers & Pages -> D1 SQL Database -> Create)
+ *   3. In Worker Settings -> Bindings -> Add -> D1 Database:
+ *        Variable name: DB
+ *   4. (Optional) Add secret/variable DB_SECRET in Worker & Render env vars
+ *   5. Set WORKER_URL env var on Render to your worker URL
+ */
+
+const SHORT_MAP = {
+  "in": "indian",
+  "d":  "desi",
+  "sp": "spicy",
+  "st": "stories",
+  "hs": "hotshots",
+  "bn": "bunny",
+  "rb": "reels",
+  "dm": "desimoja",
+  "ah": "anyhd",
+  "dx": "desinx",
+};
+
+const CDN_REFERER = {
+  "indian":   "https://desimmsxxx.com/",
+  "desi":     "https://desitales2.com/",
+  "spicy":    "https://spicymms.com/",
+  "stories":  "https://xxxindianstories.com/",
+  "hotshots": "https://indiansexstories3.com/",
+  "bunny":    "https://mmsbunny.com/",
+  "reels":    "https://reelsbaba.com/",
+  "desimoja": "https://desimoja.com/",
+  "anyhd":    "https://anyhdmovie.com/",
+  "desinx":   "https://desinx.com/",
+};
+
+let schemaReady = false;
+
+async function ensureSchema(db) {
+  if (schemaReady) return;
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS users (
+      user_id INTEGER PRIMARY KEY,
+      joined_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS deleted_videos (
+      category TEXT,
+      video_id INTEGER,
+      reported_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (category, video_id)
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS category_bounds (
+      category TEXT PRIMARY KEY,
+      min_id INTEGER,
+      max_id INTEGER,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS custom_categories (
+      cat_key TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      short TEXT NOT NULL UNIQUE,
+      url_template TEXT NOT NULL,
+      referer TEXT DEFAULT '',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS watch_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER DEFAULT 0,
+      category TEXT NOT NULL,
+      video_id INTEGER NOT NULL,
+      duration_sec INTEGER DEFAULT 0,
+      video_len_sec INTEGER DEFAULT 0,
+      completed INTEGER DEFAULT 0,
+      watched_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`),
+  ]);
+  try {
+    await db.prepare("ALTER TABLE users ADD COLUMN name TEXT DEFAULT ''").run();
+  } catch (e) {}
+  try {
+    await db.prepare("ALTER TABLE watch_logs ADD COLUMN duration_sec INTEGER DEFAULT 0").run();
+  } catch (e) {}
+  try {
+    await db.prepare("ALTER TABLE watch_logs ADD COLUMN video_len_sec INTEGER DEFAULT 0").run();
+  } catch (e) {}
+  try {
+    await db.prepare("ALTER TABLE watch_logs ADD COLUMN completed INTEGER DEFAULT 0").run();
+  } catch (e) {}
+  await db.prepare(`CREATE TABLE IF NOT EXISTS favorites (
+    user_id INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    video_id INTEGER NOT NULL,
+    saved_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, category, video_id)
+  )`).run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS top_videos (
+    category TEXT NOT NULL,
+    video_id INTEGER NOT NULL,
+    completions INTEGER DEFAULT 0,
+    unique_finishers INTEGER DEFAULT 0,
+    video_len_sec INTEGER DEFAULT 0,
+    avg_watch_sec INTEGER DEFAULT 0,
+    last_watched TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (category, video_id)
+  )`).run();
+  schemaReady = true;
+}
+
+function jsonResp(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+}
+
+async function handleDbRoute(request, env, action) {
+  if (!env || !env.DB) {
+    return jsonResp({ ok: false, error: "D1 binding 'DB' not configured" }, 503);
+  }
+  if (env.DB_SECRET && request.headers.get("X-DB-Secret") !== env.DB_SECRET) {
+    return jsonResp({ ok: false, error: "Unauthorized" }, 401);
+  }
+
+  await ensureSchema(env.DB);
+
+  if (action === "sync" && request.method === "GET") {
+    const [uRes, dRes, bRes, cRes, wRes, fRes, tRes] = await env.DB.batch([
+      env.DB.prepare("SELECT user_id, name FROM users"),
+      env.DB.prepare("SELECT category, video_id FROM deleted_videos"),
+      env.DB.prepare("SELECT category, min_id, max_id FROM category_bounds"),
+      env.DB.prepare("SELECT cat_key, title, short, url_template, referer FROM custom_categories"),
+      env.DB.prepare("SELECT user_id, category, video_id, COALESCE(duration_sec, 0) AS duration_sec, COALESCE(video_len_sec, 0) AS video_len_sec, COALESCE(completed, 0) AS completed, watched_at FROM watch_logs ORDER BY id DESC LIMIT 10000"),
+      env.DB.prepare("SELECT user_id, category, video_id, saved_at FROM favorites"),
+      env.DB.prepare("SELECT category, video_id, completions, unique_finishers, video_len_sec, avg_watch_sec, last_watched FROM top_videos"),
+    ]);
+    return jsonResp({
+      ok: true,
+      users: uRes.results || [],
+      deleted_videos: dRes.results || [],
+      category_bounds: bRes.results || [],
+      custom_categories: cRes.results || [],
+      watch_logs: (wRes.results || []).reverse(),
+      favorites: fRes.results || [],
+      top_videos: tRes.results || [],
+    });
+  }
+
+  if (request.method !== "POST") {
+    return jsonResp({ ok: false, error: "Method not allowed" }, 405);
+  }
+
+  const body = await request.json();
+
+  if (action === "user") {
+    await env.DB.prepare(`
+      INSERT INTO users (user_id, name) VALUES (?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        name = CASE WHEN excluded.name != '' THEN excluded.name ELSE users.name END
+    `).bind(body.user_id, body.name || "").run();
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "watch") {
+    await env.DB.prepare(
+      "INSERT INTO watch_logs (user_id, category, video_id, duration_sec, video_len_sec, completed, watched_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).bind(
+      body.user_id || 0,
+      body.category,
+      body.video_id,
+      body.duration_sec || 0,
+      body.video_len_sec || 0,
+      body.completed ? 1 : 0,
+      body.watched_at || new Date().toISOString().slice(0, 19).replace("T", " ")
+    ).run();
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "watch_time") {
+    const res = await env.DB.prepare(
+      "UPDATE watch_logs SET duration_sec = MAX(COALESCE(duration_sec, 0), ?), video_len_sec = MAX(COALESCE(video_len_sec, 0), ?), completed = MAX(COALESCE(completed, 0), ?) WHERE user_id = ? AND category = ? AND video_id = ? AND watched_at = ?"
+    ).bind(
+      body.duration_sec || 0,
+      body.video_len_sec || 0,
+      body.completed ? 1 : 0,
+      body.user_id || 0,
+      body.category,
+      body.video_id,
+      body.watched_at
+    ).run();
+    // Self-heal if update arrived before insert or initial watch push failed
+    if (res && res.meta && res.meta.changes === 0) {
+      await env.DB.prepare(
+        "INSERT INTO watch_logs (user_id, category, video_id, duration_sec, video_len_sec, completed, watched_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      ).bind(
+        body.user_id || 0,
+        body.category,
+        body.video_id,
+        body.duration_sec || 0,
+        body.video_len_sec || 0,
+        body.completed ? 1 : 0,
+        body.watched_at
+      ).run();
+    }
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "deleted") {
+    await env.DB.prepare("INSERT OR IGNORE INTO deleted_videos (category, video_id) VALUES (?, ?)")
+      .bind(body.category, body.video_id)
+      .run();
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "bounds") {
+    await env.DB.prepare(`
+      INSERT INTO category_bounds (category, min_id, max_id, updated_at)
+      VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(category) DO UPDATE SET
+        min_id = excluded.min_id,
+        max_id = MAX(category_bounds.max_id, excluded.max_id),
+        updated_at = CURRENT_TIMESTAMP
+    `).bind(body.category, body.min_id, body.max_id).run();
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "custom_category") {
+    await env.DB.prepare(`
+      INSERT OR REPLACE INTO custom_categories (cat_key, title, short, url_template, referer)
+      VALUES (?, ?, ?, ?, ?)
+    `).bind(body.cat_key, body.title, body.short, body.url_template, body.referer || "").run();
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "delete_custom_category") {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM custom_categories WHERE cat_key = ?").bind(body.cat_key),
+      env.DB.prepare("DELETE FROM category_bounds WHERE category = ?").bind(body.cat_key),
+    ]);
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "favorite") {
+    if (body.op === "remove") {
+      await env.DB.prepare("DELETE FROM favorites WHERE user_id = ? AND category = ? AND video_id = ?")
+        .bind(body.user_id || 0, body.category, body.video_id)
+        .run();
+    } else {
+      await env.DB.prepare("INSERT OR REPLACE INTO favorites (user_id, category, video_id, saved_at) VALUES (?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP))")
+        .bind(body.user_id || 0, body.category, body.video_id, body.saved_at || "")
+        .run();
+    }
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "top_video") {
+    await env.DB.prepare(`
+      INSERT INTO top_videos (category, video_id, completions, unique_finishers, video_len_sec, avg_watch_sec, last_watched)
+      VALUES (?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP))
+      ON CONFLICT(category, video_id) DO UPDATE SET
+        completions = MAX(top_videos.completions, excluded.completions),
+        unique_finishers = MAX(top_videos.unique_finishers, excluded.unique_finishers),
+        video_len_sec = MAX(top_videos.video_len_sec, excluded.video_len_sec),
+        avg_watch_sec = MAX(top_videos.avg_watch_sec, excluded.avg_watch_sec),
+        last_watched = excluded.last_watched
+    `).bind(
+      body.category,
+      body.video_id,
+      body.completions || 0,
+      body.unique_finishers || 0,
+      body.video_len_sec || 0,
+      body.avg_watch_sec || 0,
+      body.last_watched || ""
+    ).run();
+    return jsonResp({ ok: true });
+  }
+
+  return jsonResp({ ok: false, error: "Unknown db action" }, 404);
+}
+
+function buildCdnUrl(short, n) {
+  const num    = parseInt(n, 10);
+  const folder = Math.floor(num / 1000) * 1000;
+
+  if (short === "in") {
+    return `https://cdn.desimmsxxx.com/${folder}/${num}/${num}.mp4`;
+
+  } else if (short === "d") {
+    return `https://cdn.desitales2.com/${folder}/${num}/${num}.mp4`;
+
+  } else if (short === "sp") {
+    return `https://cdn.spicymms.com/${folder}/${num}/${num}.mp4`;
+
+  } else if (short === "st") {
+    return `https://cdn.xxxindianstories.com/${folder}/${num}/${num}.mp4`;
+
+  } else if (short === "hs") {
+    return `https://cdn2.indiansexstories3.com/${folder}/${num}/${num}.mp4`;
+
+  } else if (short === "bn") {
+    return `https://st14.mmsbunny.com/${folder}/${num}/${num}_720p.mp4`;
+
+  } else if (short === "rb") {
+    return `https://cdn.reelsbaba.com/${folder}/${num}/${num}_720p.mp4`;
+
+  } else if (short === "dm") {
+    return `https://cdn.desimoja.com/${folder}/${num}/${num}_720p.mp4`;
+
+  } else if (short === "ah") {
+    return `https://server.anyhdmovie.com/files/${num}.mp4`;
+
+  } else if (short === "dx") {
+    let srv = 4;
+    if (num < 200000)      srv = 1;
+    else if (num < 300000) srv = 2;
+    else if (num < 400000) srv = 3;
+    return `https://server${srv}.desinx.com/${num}.mp4`;
+
+  } else {
+    return null;
+  }
+}
+
+async function proxyStream(cdnUrl, referer, request) {
+  const upstreamHeaders = {
+    "Referer":    referer,
+    "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) " +
+                  "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                  "Chrome/116.0.0.0 Mobile Safari/537.36",
+    "Accept":     "video/mp4,video/*;q=0.9,*/*;q=0.8",
+  };
+
+  const rangeHeader = request.headers.get("Range");
+  if (rangeHeader) {
+    upstreamHeaders["Range"] = rangeHeader;
+  }
+
+  const cdnResp = await fetch(cdnUrl, { headers: upstreamHeaders });
+
+  const respHeaders = new Headers();
+  respHeaders.set("Access-Control-Allow-Origin", "*");
+  respHeaders.set("Accept-Ranges", "bytes");
+
+  const ct = cdnResp.headers.get("Content-Type");
+  respHeaders.set("Content-Type", ct || "video/mp4");
+
+  const cl = cdnResp.headers.get("Content-Length");
+  if (cl) respHeaders.set("Content-Length", cl);
+
+  const cr = cdnResp.headers.get("Content-Range");
+  if (cr) respHeaders.set("Content-Range", cr);
+
+  return new Response(cdnResp.body, {
+    status:  cdnResp.status,
+    headers: respHeaders,
+  });
+}
+
+export default {
+  async fetch(request, env) {
+
+    // CORS preflight
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        headers: {
+          "Access-Control-Allow-Origin":  "*",
+          "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Range, Content-Type, X-DB-Secret",
+        },
+      });
+    }
+
+    const url   = new URL(request.url);
+    const parts = url.pathname.split("/").filter(Boolean);
+
+    // Persistent D1 Database API: /db/{action}
+    if (parts[0] === "db" && parts.length >= 2) {
+      try {
+        return await handleDbRoute(request, env, parts[1]);
+      } catch (err) {
+        return jsonResp({ ok: false, error: err.message }, 500);
+      }
+    }
+
+    // Dynamic proxy route for admin-added categories: /proxy?url=...&ref=...
+    if (parts[0] === "proxy") {
+      const targetUrl = url.searchParams.get("url");
+      if (!targetUrl || (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://"))) {
+        return new Response("Invalid URL", { status: 400 });
+      }
+      const ref = url.searchParams.get("ref") || (new URL(targetUrl).origin + "/");
+      return proxyStream(targetUrl, ref, request);
+    }
+
+    // Expect: /{short}/{n}
+    if (parts.length < 2 || !SHORT_MAP[parts[0]]) {
+      return new Response("Not found", { status: 404 });
+    }
+
+    const short    = parts[0];
+    const n        = parts[1];
+    const category = SHORT_MAP[short];
+    const cdnUrl   = buildCdnUrl(short, n);
+
+    if (!cdnUrl) {
+      return new Response("Not found", { status: 404 });
+    }
+
+    return proxyStream(cdnUrl, CDN_REFERER[category], request);
+  },
+};
